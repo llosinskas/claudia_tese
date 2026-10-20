@@ -10,6 +10,7 @@ import time
 from collections import defaultdict
 
 from models.Microrrede import Microrrede
+from models.schemas import MicrorredeSchema
 from models.CRUD import Ler, Ler_Objeto
 import models.CRUD as _crud
 from analises.config import ConfigAnalise

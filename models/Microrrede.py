@@ -1,7 +1,9 @@
 from sqlalchemy import Column, Integer, String, create_engine, Float, ForeignKey, JSON
 from sqlalchemy.orm import relationship
-from database.database_config import Base, engine
+from database.database_config import Base, engine, SessionLocal
 import ast 
+
+session = SessionLocal() 
 
 
 class Carga(Base):
