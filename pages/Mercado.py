@@ -6,6 +6,8 @@ import plotly.express as px
 from plotly.subplots import make_subplots
 import json
 import copy
+import dataclasses
+import random
 import time
 from collections import defaultdict
 
@@ -15,6 +17,15 @@ from models.CRUD import Ler, Ler_Objeto
 import models.CRUD as _crud
 from analises.config import ConfigAnalise
 from mercado.simulacao_simultanea import SimuladorMercado
+from mercado.falhas import (
+    EventoFalha,
+    ALVOS,
+    ROTULOS_ALVO,
+    ALVO_POR_ROTULO,
+    gerar_falhas_aleatorias,
+    tabela_falhas,
+    nome_base_mg,
+)
 from Tools.system_info import renderizar_caixa_sistema
 from Tools.Solar.gerar_curva_solar_sazonal import (
     gerar_curvas_sazonais,
@@ -31,18 +42,13 @@ class SimuladorSemTransacao(SimuladorMercado):
     """
     Mesmo despacho local do SimuladorMercado (Solar → Bateria → Diesel/Biogás,
     em ordem de custo), porém SEM mercado P2P: nenhuma microrrede compra ou
-    vende para outra. Todo déficit residual é suprido pela concessionária.
+    vende para outra. Todo déficit residual é suprido pela concessionária
+    (ou, se a rede estiver em falha, fica registrado como energia não suprida).
     """
 
     def _matching_mercado(self, estados, deficits, t):
         for nome, deficit in deficits.items():
-            if deficit <= 0.001:
-                continue
-            estado = estados[nome]
-            mg = estado.microrrede
-            if mg.concessionaria:
-                estado.uso_concessionaria[t] += deficit
-                estado.custo_concessionaria[t] += deficit * mg.concessionaria.tarifa / 60
+            self._suprir_residual(estados[nome], deficit, t)
 
 
 def _kwh(arr) -> float:
@@ -120,16 +126,64 @@ def _add_perfil_estado(fig, est, row, col, showlegend):
             line=dict(width=0), stackgroup=grupo, fillcolor=cor,
             showlegend=showlegend,
         ), row=row, col=col)
+    ens = getattr(est, "energia_nao_suprida", None)
+    if ens is not None and np.sum(ens) > 0:
+        fig.add_trace(go.Scatter(
+            x=horas_, y=ens, mode="lines", name="Não Suprida (falha)", legendgroup="Não Suprida",
+            line=dict(width=0), stackgroup=grupo, fillcolor="rgba(220,20,60,0.75)",
+            showlegend=showlegend,
+        ), row=row, col=col)
     fig.add_trace(go.Scatter(
         x=horas_, y=est.curva_carga, mode="lines", name="Demanda", legendgroup="Demanda",
         line=dict(color="red", width=2, dash="dash"), showlegend=showlegend,
     ), row=row, col=col)
+    nominal = getattr(est, "curva_carga_nominal", None)
+    if nominal is not None and np.any(np.abs(nominal - est.curva_carga) > 1e-6):
+        fig.add_trace(go.Scatter(
+            x=horas_, y=nominal, mode="lines", name="Demanda Nominal (sem falha)",
+            legendgroup="Demanda Nominal",
+            line=dict(color="gray", width=1.5, dash="dot"), showlegend=showlegend,
+        ), row=row, col=col)
+    _sombrear_falhas(fig, est, row, col)
     if np.sum(est.energia_vendida) > 0:
         fig.add_trace(go.Scatter(
             x=horas_, y=-est.energia_vendida, mode="lines", name="Venda P2P", legendgroup="Venda P2P",
             line=dict(color="#FF4500", width=1), fill="tozeroy",
             fillcolor="rgba(255,69,0,0.3)", showlegend=showlegend,
         ), row=row, col=col)
+
+
+def _segmentos(mascara):
+    """Converte uma máscara booleana (1440) em lista de (início, fim) em minutos."""
+    segs = []
+    m = np.concatenate([[False], np.asarray(mascara, dtype=bool), [False]])
+    dif = np.diff(m.astype(int))
+    for ini, fim in zip(np.where(dif == 1)[0], np.where(dif == -1)[0]):
+        segs.append((int(ini), int(fim)))
+    return segs
+
+
+def _mascara_falhas_estado(est):
+    """Minutos em que alguma fonte da MG está em falha ou a carga foi alterada."""
+    m = np.zeros(1440, dtype=bool)
+    for attr in ("disp_solar", "disp_bateria", "disp_diesel", "disp_biogas", "disp_concessionaria"):
+        d = getattr(est, attr, None)
+        if d is not None:
+            m |= np.asarray(d) < 1.0
+    nominal = getattr(est, "curva_carga_nominal", None)
+    if nominal is not None:
+        m |= np.abs(np.asarray(nominal) - est.curva_carga) > 1e-6
+    return m
+
+
+def _sombrear_falhas(fig, est, row, col):
+    """Sombreia no gráfico os intervalos com falha ativa na microrrede."""
+    for ini, fim in _segmentos(_mascara_falhas_estado(est)):
+        fig.add_vrect(
+            x0=ini / 60, x1=fim / 60, fillcolor="rgba(220,20,60,0.08)",
+            line=dict(color="rgba(220,20,60,0.5)", width=1, dash="dot"),
+            layer="below", row=row, col=col,
+        )
 
 
 st.set_page_config(page_title="Mercado de Energia", layout="wide")
@@ -245,6 +299,225 @@ for idx, est in enumerate(estacoes_selecionadas):
 st.divider()
 
 # ============================================================
+# FALHAS NAS FONTES E NAS CARGAS
+# ============================================================
+
+st.header("⚠️ Falhas nas Fontes e nas Cargas")
+st.caption(
+    "Simula falhas durante o dia: uma fonte perde parte ou toda a capacidade, a rede da "
+    "concessionária cai (apagão) ou uma carga é desligada/aumenta. As falhas são definidas por "
+    "**nome de microrrede** e valem para todas as estações simuladas, nos cenários "
+    "Sem Transação e P2P e nas re-simulações da otimização pós-dia. "
+    "Durante uma falha da concessionária, a MG aceita comprar energia P2P mesmo acima da tarifa; "
+    "o que não puder ser suprido vira **energia não suprida**."
+)
+
+MODOS_FALHA = [
+    "Sem falhas",
+    "Aleatórias",
+    "Definidas pelo usuário",
+    "Aleatórias + definidas pelo usuário",
+]
+modo_falha = st.radio("Modo de falhas", MODOS_FALHA, horizontal=True, key="m1_modo_falha")
+
+mgs_sel_falha = [mg for est in estacoes_selecionadas for mg in mgs_por_estacao[est]]
+nomes_mg_falha = sorted({nome_base_mg(mg) for mg in mgs_sel_falha})
+nomes_cargas_falha = sorted({
+    c.nome for mg in mgs_sel_falha if mg.carga for c in mg.carga.cargaFixa
+})
+falhas_aleatorias = []
+falhas_manuais = []
+
+if modo_falha in ("Aleatórias", "Aleatórias + definidas pelo usuário"):
+    st.subheader("🎲 Falhas aleatórias")
+    if "m1_falha_semente" not in st.session_state:
+        st.session_state["m1_falha_semente"] = 42
+
+    def _nova_semente():
+        st.session_state["m1_falha_semente"] = random.randint(0, 999_999)
+
+    col_fa1, col_fa2, col_fa3 = st.columns(3)
+    with col_fa1:
+        alvos_rand = st.multiselect(
+            "Onde podem ocorrer falhas",
+            [ROTULOS_ALVO[a] for a in ALVOS],
+            default=[ROTULOS_ALVO[a] for a in ("Solar", "Bateria", "Diesel", "Biogas", "Concessionaria")],
+            key="m1_falha_alvos",
+        )
+        prob_falha = st.slider(
+            "Probabilidade de falha por fonte/carga no dia (%)", 0, 100, 30, 5,
+            key="m1_falha_prob",
+            help="Para cada microrrede e cada item selecionado, chance de ocorrer uma falha no dia.",
+        ) / 100.0
+    with col_fa2:
+        dur_falha = st.slider(
+            "Duração da falha (min)", 5, 720, (30, 180), 5, key="m1_falha_dur",
+        )
+        sev_falha = st.slider(
+            "Severidade nas fontes (% da capacidade perdida)", 10, 100, (100, 100), 5,
+            key="m1_falha_sev",
+            help="100% = fonte totalmente indisponível. Valores menores = falha parcial.",
+        )
+    with col_fa3:
+        tipo_falha_carga = st.radio(
+            "Falha na carga",
+            ["Desligamento da carga", "Aumento de demanda"],
+            key="m1_falha_tipo_carga",
+        )
+        var_carga_rand = -1.0
+        if tipo_falha_carga == "Aumento de demanda":
+            var_carga_rand = st.slider(
+                "Aumento de demanda (%)", 10, 200, 50, 10, key="m1_falha_aumento",
+            ) / 100.0
+        c_sem1, c_sem2 = st.columns([2, 1])
+        semente = c_sem1.number_input(
+            "Semente", min_value=0, max_value=999_999, step=1, key="m1_falha_semente",
+            help="Mesma semente = mesmas falhas (reprodutível).",
+        )
+        c_sem2.button("🎲 Sortear", on_click=_nova_semente, key="m1_falha_sortear",
+                      help="Sorteia um novo conjunto de falhas.")
+
+    falhas_aleatorias = gerar_falhas_aleatorias(
+        mgs_sel_falha,
+        alvos=[ALVO_POR_ROTULO[r] for r in alvos_rand],
+        probabilidade=prob_falha,
+        duracao_min=dur_falha[0],
+        duracao_max=dur_falha[1],
+        severidade_min=sev_falha[0] / 100.0,
+        severidade_max=sev_falha[1] / 100.0,
+        variacao_carga=var_carga_rand,
+        semente=int(semente),
+    )
+
+if modo_falha in ("Definidas pelo usuário", "Aleatórias + definidas pelo usuário"):
+    st.subheader("✍️ Falhas definidas pelo usuário")
+    st.caption(
+        "Adicione uma linha por falha. **Severidade** vale para fontes (100% = indisponível). "
+        "**Variação da carga** vale para o alvo Carga (−100% = carga desligada, +50% = 50% acima). "
+        "Em **Carga**, escolha uma carga específica ou *(total)* para toda a demanda da MG."
+    )
+    if "m1_falhas_manuais_base" not in st.session_state:
+        st.session_state["m1_falhas_manuais_base"] = pd.DataFrame({
+            "Microrrede": pd.Series([nomes_mg_falha[0]] if nomes_mg_falha else [], dtype="object"),
+            "Alvo": pd.Series(["Concessionária"] if nomes_mg_falha else [], dtype="object"),
+            "Carga": pd.Series(["(total)"] if nomes_mg_falha else [], dtype="object"),
+            "Início (h)": pd.Series([18.0] if nomes_mg_falha else [], dtype="float"),
+            "Fim (h)": pd.Series([20.0] if nomes_mg_falha else [], dtype="float"),
+            "Severidade (%)": pd.Series([100.0] if nomes_mg_falha else [], dtype="float"),
+            "Variação da carga (%)": pd.Series([-100.0] if nomes_mg_falha else [], dtype="float"),
+        })
+    df_manual = st.data_editor(
+        st.session_state["m1_falhas_manuais_base"],
+        num_rows="dynamic",
+        width='stretch',
+        hide_index=True,
+        key="m1_falhas_editor",
+        column_config={
+            "Microrrede": st.column_config.SelectboxColumn(options=nomes_mg_falha, required=True),
+            "Alvo": st.column_config.SelectboxColumn(
+                options=[ROTULOS_ALVO[a] for a in ALVOS], required=True,
+            ),
+            "Carga": st.column_config.SelectboxColumn(
+                options=["(total)"] + nomes_cargas_falha, default="(total)",
+                help="Usado apenas quando o alvo é Carga.",
+            ),
+            "Início (h)": st.column_config.NumberColumn(min_value=0.0, max_value=24.0, step=0.25, default=12.0, format="%.2f"),
+            "Fim (h)": st.column_config.NumberColumn(min_value=0.0, max_value=24.0, step=0.25, default=13.0, format="%.2f"),
+            "Severidade (%)": st.column_config.NumberColumn(min_value=0.0, max_value=100.0, step=5.0, default=100.0),
+            "Variação da carga (%)": st.column_config.NumberColumn(min_value=-100.0, max_value=300.0, step=5.0, default=-100.0),
+        },
+    )
+    linhas_invalidas = []
+    for i, row in df_manual.reset_index(drop=True).iterrows():
+        mg_nome, alvo_rot = row.get("Microrrede"), row.get("Alvo")
+        ini_h, fim_h = row.get("Início (h)"), row.get("Fim (h)")
+        if pd.isna(mg_nome) or pd.isna(alvo_rot) or pd.isna(ini_h) or pd.isna(fim_h):
+            linhas_invalidas.append(i + 1)
+            continue
+        ini, fim = int(round(float(ini_h) * 60)), int(round(float(fim_h) * 60))
+        if fim <= ini:
+            linhas_invalidas.append(i + 1)
+            continue
+        alvo = ALVO_POR_ROTULO[alvo_rot]
+        sev = row.get("Severidade (%)")
+        var = row.get("Variação da carga (%)")
+        carga_nome = row.get("Carga")
+        falhas_manuais.append(EventoFalha(
+            microrrede=str(mg_nome),
+            alvo=alvo,
+            inicio=ini,
+            fim=fim,
+            severidade=(100.0 if pd.isna(sev) else float(sev)) / 100.0,
+            variacao=(-100.0 if pd.isna(var) else float(var)) / 100.0,
+            carga=None if (alvo != "Carga" or pd.isna(carga_nome) or carga_nome == "(total)") else str(carga_nome),
+            origem="Manual",
+        ))
+    if linhas_invalidas:
+        st.warning(
+            "Linhas ignoradas (incompletas ou com fim ≤ início): "
+            + ", ".join(str(i) for i in linhas_invalidas)
+        )
+
+falhas_config = falhas_aleatorias + falhas_manuais
+
+if modo_falha != "Sem falhas":
+    custo_deficit = st.number_input(
+        "Custo da energia não suprida (R$/kWh)", min_value=0.0, value=0.0, step=0.5,
+        key="m1_custo_deficit",
+        help="Penalidade somada ao custo da MG por kWh que nenhuma fonte, vizinho ou a rede "
+             "conseguiu suprir. 0 = a energia não suprida é apenas reportada, sem entrar no custo.",
+    )
+else:
+    custo_deficit = 0.0
+
+if falhas_config:
+    st.markdown(f"**{len(falhas_config)} falha(s) programada(s)**")
+    col_tf1, col_tf2 = st.columns([1, 1])
+    with col_tf1:
+        st.dataframe(pd.DataFrame(tabela_falhas(falhas_config)), width='stretch', hide_index=True)
+    with col_tf2:
+        cores_alvo = {
+            "Solar": "#F6C700", "Bateria": "#32CD32", "Diesel": "#808080",
+            "Biogás": "#8B4513", "Concessionária": "#4169E1", "Carga": "#DC143C",
+        }
+        fig_tl = go.Figure()
+        alvos_leg = set()
+        for ev in sorted(falhas_config, key=lambda e: (e.microrrede, e.alvo)):
+            rot = ROTULOS_ALVO[ev.alvo]
+            fig_tl.add_trace(go.Bar(
+                y=[f"{ev.microrrede} · {rot}"], x=[ev.duracao / 60], base=[ev.inicio / 60],
+                orientation="h", marker_color=cores_alvo.get(rot, "#999"),
+                name=rot, legendgroup=rot, showlegend=rot not in alvos_leg,
+                hovertext=f"{ev.microrrede}: {ev.descricao()} ({ev.inicio//60:02d}:{ev.inicio%60:02d}–{ev.fim//60:02d}:{ev.fim%60:02d})",
+                hoverinfo="text",
+            ))
+            alvos_leg.add(rot)
+        fig_tl.update_layout(
+            title=dict(text="<b>Linha do tempo das falhas</b>", font=dict(color="black", size=16)),
+            barmode="overlay",
+            xaxis=dict(
+                range=[0, 24], tickmode="array", tickangle=0,
+                tickvals=list(range(0, 25, 4)),
+                ticktext=[f"{h:02d}:00" for h in range(0, 25, 4)],
+                title=dict(text="<b>Hora do Dia</b>", font=dict(color="black", size=14)),
+                tickfont=dict(color="black", size=12),
+            ),
+            yaxis=dict(autorange="reversed", tickfont=dict(color="black", size=12)),
+            height=max(250, 40 * len({(e.microrrede, e.alvo) for e in falhas_config}) + 120),
+            font=dict(color="black", size=13, family="Arial, sans-serif"),
+            margin=dict(l=10, r=10, t=50, b=40),
+            legend=dict(orientation="h", yanchor="top", y=-0.35, xanchor="left", x=0),
+        )
+        st.plotly_chart(fig_tl, width='stretch', key="m1_falhas_timeline")
+elif modo_falha != "Sem falhas":
+    st.info("Nenhuma falha programada com as opções atuais.")
+
+config.falhas = falhas_config
+config.custo_deficit = float(custo_deficit)
+
+st.divider()
+
+# ============================================================
 # SIMULAÇÃO SAZONAL
 # ============================================================
 
@@ -340,6 +613,7 @@ if executar:
     st.session_state["m1_estacoes_simuladas"] = estacoes_selecionadas
     st.session_state["m1_mgs_por_estacao"] = dict(mgs_por_estacao)
     st.session_state["m1_fatores_carga"] = fatores_carga
+    st.session_state["m1_config_simulacao"] = config
     
     st.session_state["m1_tempo_simulador_mercado"] = tempo_simulador_mercado
     st.session_state["m1_tempo_simulador_isolado"] = tempo_simulador_isolado
@@ -393,6 +667,56 @@ if "m1_resultados_sazonais" in st.session_state:
                 "Custo Total (Mercado)",
                 f"R$ {sum(resultado.custo_total_por_mg.values()):,.2f}",
             )
+
+            # --- IMPACTO DAS FALHAS ---
+            falhas_sim = getattr(resultado, "falhas", None) or []
+            if falhas_sim:
+                st.divider()
+                st.subheader(f"⚠️ Impacto das Falhas — {estacao}")
+                res_iso_f = resultados_sazonais[estacao].get("resultado_isolado")
+                ens_com = getattr(resultado, "energia_nao_suprida_total_kwh", 0.0)
+                ens_sem = getattr(res_iso_f, "energia_nao_suprida_total_kwh", 0.0) if res_iso_f else 0.0
+                nomes_est_f = {nome_base_mg(n) for n in nomes}
+                falhas_est = [f for f in falhas_sim if f.microrrede in nomes_est_f]
+                cf1, cf2, cf3 = st.columns(3)
+                cf1.metric("Falhas nesta estação", len(falhas_est))
+                cf2.metric("Energia Não Suprida — Sem Transação", f"{ens_sem:,.2f} kWh")
+                cf3.metric(
+                    "Energia Não Suprida — Com P2P",
+                    f"{ens_com:,.2f} kWh",
+                    f"{ens_com - ens_sem:,.2f} kWh vs sem transação",
+                    delta_color="inverse",
+                )
+                linhas_f = []
+                for n in nomes:
+                    e_com = resultado.estados[n]
+                    e_sem = res_iso_f.estados[n] if res_iso_f else None
+                    mins_falha = int(_mascara_falhas_estado(e_com).sum())
+                    linhas_f.append({
+                        "Microrrede": n,
+                        "Falhas": sum(1 for f in falhas_est if f.microrrede == nome_base_mg(n)),
+                        "Tempo com falha (h)": mins_falha / 60,
+                        "Não Suprida Sem Transação (kWh)": _kwh(e_sem.energia_nao_suprida) if e_sem else 0.0,
+                        "Não Suprida Com P2P (kWh)": _kwh(e_com.energia_nao_suprida),
+                        "Comprado P2P na falha (kWh)": _kwh(e_com.energia_comprada * _mascara_falhas_estado(e_com)),
+                        "Vendido P2P na falha (kWh)": _kwh(e_com.energia_vendida * _mascara_falhas_estado(e_com)),
+                    })
+                st.dataframe(
+                    pd.DataFrame(linhas_f).style.format({
+                        "Tempo com falha (h)": "{:,.2f}",
+                        "Não Suprida Sem Transação (kWh)": "{:,.2f}",
+                        "Não Suprida Com P2P (kWh)": "{:,.2f}",
+                        "Comprado P2P na falha (kWh)": "{:,.2f}",
+                        "Vendido P2P na falha (kWh)": "{:,.2f}",
+                    }),
+                    width='stretch', hide_index=True,
+                )
+                with st.expander("Falhas aplicadas nesta estação"):
+                    st.dataframe(pd.DataFrame(tabela_falhas(falhas_est)), width='stretch', hide_index=True)
+                st.caption(
+                    "Os intervalos com falha aparecem sombreados em vermelho nos perfis energéticos; "
+                    "a área vermelha sólida é a energia não suprida."
+                )
 
             st.divider()
 
@@ -1375,6 +1699,10 @@ if "m1_resultados_sazonais" in st.session_state:
 
     otimizar = otimizar_heuristica or otimizar_milp
 
+    # Os otimizadores re-simulam com a MESMA configuração (fontes e falhas)
+    # usada na simulação base, mesmo que os widgets tenham mudado depois.
+    config_simulada = st.session_state.get("m1_config_simulacao", config)
+
     def _mgs_frescas_estacao(estacao):
         """
         Recarrega as MGs da estação e reaplica as MESMAS modificações sazonais
@@ -1457,7 +1785,7 @@ if "m1_resultados_sazonais" in st.session_state:
                 # Leitura do BD fora do cronômetro
                 mgs_metodo = _mgs_frescas_estacao(estacao)
                 otm = cls_otm(
-                    microrredes=mgs_metodo, config=config,
+                    microrredes=mgs_metodo, config=config_simulada,
                     margem_venda=margem, coef_perda_km=coef_perda, **kwargs,
                 )
                 t0 = time.perf_counter()
@@ -1510,13 +1838,13 @@ if "m1_resultados_sazonais" in st.session_state:
 
             otimizador = cls_otm_ind(
                 microrredes=_mgs_frescas_estacao(estacao),
-                config=config,
+                config=config_simulada,
                 margem_venda=margem,
                 coef_perda_km=coef_perda,
             )
             otimizador_iso = cls_otm_ind(
                 microrredes=_mgs_frescas_estacao(estacao),
-                config=config,
+                config=config_simulada,
                 margem_venda=margem,
                 coef_perda_km=coef_perda,
                 simulador_cls=SimuladorSemTransacao,

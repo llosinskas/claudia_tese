@@ -25,6 +25,7 @@ from Tools.Diesel.Ferramentas_diesel import Consumo_diesel
 from Tools.Biogas.Ferramentas_biogas import Consumo_biogas
 from Tools.distancia import distancia_haversine
 from analises.config import ConfigAnalise
+from mercado.falhas import fator_disponibilidade, aplicar_falhas_carga
 
 
 # ============================================================
@@ -86,6 +87,16 @@ class EstadoMG:
     hist_nivel_diesel: np.ndarray = field(default_factory=lambda: np.zeros(1440))
     hist_nivel_biogas: np.ndarray = field(default_factory=lambda: np.zeros(1440))
 
+    # Falhas: fração disponível de cada fonte por minuto (1 = normal, 0 = falha total)
+    disp_solar: np.ndarray = field(default_factory=lambda: np.ones(1440))
+    disp_bateria: np.ndarray = field(default_factory=lambda: np.ones(1440))
+    disp_diesel: np.ndarray = field(default_factory=lambda: np.ones(1440))
+    disp_biogas: np.ndarray = field(default_factory=lambda: np.ones(1440))
+    disp_concessionaria: np.ndarray = field(default_factory=lambda: np.ones(1440))
+    curva_carga_nominal: np.ndarray = field(default_factory=lambda: np.zeros(1440))
+    energia_nao_suprida: np.ndarray = field(default_factory=lambda: np.zeros(1440))
+    custo_deficit: np.ndarray = field(default_factory=lambda: np.zeros(1440))
+
 
 @dataclass
 class ResultadoSimulacao:
@@ -103,6 +114,11 @@ class ResultadoSimulacao:
     volume_total_kwh: float = 0.0
     perdas_totais_kwh: float = 0.0
     num_transacoes: int = 0
+
+    # Falhas
+    energia_nao_suprida_por_mg: Dict[str, float] = field(default_factory=dict)   # kWh
+    energia_nao_suprida_total_kwh: float = 0.0
+    falhas: List = field(default_factory=list)
 
 
 # ============================================================
@@ -132,6 +148,8 @@ class SimuladorMercado:
         self.coef_perda_km = coef_perda_km
         self.trades: List[TradeRecord] = []
         self.cache_distancias: Dict[Tuple[str, str], float] = {}
+        self.falhas = list(getattr(config, 'falhas', None) or [])
+        self.custo_deficit = float(getattr(config, 'custo_deficit', 0.0) or 0.0)
         
     def _inicializar_estado(self, mg) -> EstadoMG:
         """Cria o estado inicial de uma microrrede."""
@@ -142,6 +160,14 @@ class SimuladorMercado:
             curva_carga = np.array(CurvaCarga(mg.carga), dtype=float)
         else:
             curva_carga = np.zeros(1440)
+        curva_carga_nominal = curva_carga.copy()
+        curva_carga = aplicar_falhas_carga(curva_carga, mg, self.falhas)
+
+        # Disponibilidade de cada fonte (falhas)
+        disp = {
+            alvo: fator_disponibilidade(self.falhas, mg, alvo)
+            for alvo in ('Solar', 'Bateria', 'Diesel', 'Biogas', 'Concessionaria')
+        }
         
         # Curva solar
         curva_solar = np.zeros(1440)
@@ -151,6 +177,7 @@ class SimuladorMercado:
             else:
                 curva_solar_raw = mg.solar.curva_geracao
             curva_solar = np.array([min(float(v), mg.solar.potencia) for v in curva_solar_raw])
+            curva_solar = curva_solar * disp['Solar']
         
         # Níveis iniciais
         nivel_bateria = 0.0
@@ -194,6 +221,14 @@ class SimuladorMercado:
             hist_nivel_bateria=np.zeros(1440),
             hist_nivel_diesel=np.zeros(1440),
             hist_nivel_biogas=np.zeros(1440),
+            disp_solar=disp['Solar'],
+            disp_bateria=disp['Bateria'],
+            disp_diesel=disp['Diesel'],
+            disp_biogas=disp['Biogas'],
+            disp_concessionaria=disp['Concessionaria'],
+            curva_carga_nominal=curva_carga_nominal,
+            energia_nao_suprida=np.zeros(1440),
+            custo_deficit=np.zeros(1440),
         )
         return estado
         
@@ -264,9 +299,10 @@ class SimuladorMercado:
                 estado.custo_solar[t] = uso * mg.solar.custo_kwh / 60
                 restante -= uso
                 
-                # Excesso solar carrega bateria
+                # Excesso solar carrega bateria (limitado pela potência disponível)
                 if mg.bateria and self.config.fonte_disponivel('Bateria', mg):
-                    excesso_solar = solar_disp - uso
+                    excesso_solar = min(solar_disp - uso,
+                                        mg.bateria.potencia * estado.disp_bateria[t])
                     if excesso_solar > 0:
                         estado.nivel_bateria, _, energia_arm, _, _ = gerenciar_bateria(
                             estado.nivel_bateria, mg.bateria, geracao_excedente_kw=excesso_solar
@@ -274,24 +310,29 @@ class SimuladorMercado:
                         estado.recarga_bateria[t] = energia_arm
                         
             elif fonte_nome == 'Bateria' and mg.bateria:
+                pot_bat = mg.bateria.potencia * estado.disp_bateria[t]
+                if pot_bat <= 0:
+                    continue
                 estado.nivel_bateria, energia_fornecida, _, _, _ = gerenciar_bateria(
-                    estado.nivel_bateria, mg.bateria, carga_solicitada_kw=restante
+                    estado.nivel_bateria, mg.bateria, carga_solicitada_kw=min(restante, pot_bat)
                 )
                 estado.uso_bateria[t] = energia_fornecida
                 estado.custo_bateria[t] = energia_fornecida * mg.bateria.custo_kwh / 60
                 restante -= energia_fornecida
                 
             elif fonte_nome == 'Diesel' and mg.diesel:
-                if estado.nivel_diesel > 0:
-                    uso = min(mg.diesel.potencia, restante)
+                pot_diesel = mg.diesel.potencia * estado.disp_diesel[t]
+                if estado.nivel_diesel > 0 and pot_diesel > 0:
+                    uso = min(pot_diesel, restante)
                     estado.uso_diesel[t] = uso
                     estado.custo_diesel[t] = uso * mg.diesel.custo_por_kWh / 60
                     _, estado.nivel_diesel, _ = Consumo_diesel(estado.nivel_diesel, uso, mg.diesel)
                     restante -= uso
                     
             elif fonte_nome == 'Biogas' and mg.biogas:
-                if estado.nivel_biogas > 0:
-                    uso = min(mg.biogas.potencia, restante)
+                pot_biogas = mg.biogas.potencia * estado.disp_biogas[t]
+                if estado.nivel_biogas > 0 and pot_biogas > 0:
+                    uso = min(pot_biogas, restante)
                     estado.uso_biogas[t] = uso
                     estado.custo_biogas[t] = uso * mg.biogas.custo_por_kWh / 60
                     _, estado.nivel_biogas, _ = Consumo_biogas(estado.nivel_biogas, uso, mg.biogas)
@@ -326,14 +367,14 @@ class SimuladorMercado:
         # Diesel: potência máxima - uso atual
         if mg.diesel and self.config.fonte_disponivel('Diesel', mg) and estado.nivel_diesel > 0:
             uso_atual = estado.uso_diesel[t]
-            disponivel = mg.diesel.potencia - uso_atual
+            disponivel = mg.diesel.potencia * estado.disp_diesel[t] - uso_atual
             if disponivel > 0.1:
                 extras.append(('Diesel', disponivel, mg.diesel.custo_por_kWh))
         
         # Biogás: potência máxima - uso atual
         if mg.biogas and self.config.fonte_disponivel('Biogas', mg) and estado.nivel_biogas > 0:
             uso_atual = estado.uso_biogas[t]
-            disponivel = mg.biogas.potencia - uso_atual
+            disponivel = mg.biogas.potencia * estado.disp_biogas[t] - uso_atual
             if disponivel > 0.1:
                 extras.append(('Biogas', disponivel, mg.biogas.custo_por_kWh))
         
@@ -359,6 +400,10 @@ class SimuladorMercado:
             estado_comp = estados[comp_nome]
             mg_comp = estado_comp.microrrede
             tarifa_rede = mg_comp.concessionaria.tarifa if mg_comp.concessionaria else float('inf')
+            # Rede em falha: não há tarifa de referência — qualquer oferta P2P
+            # é melhor do que deixar a carga sem energia.
+            if estado_comp.disp_concessionaria[t] < 1.0:
+                tarifa_rede = float('inf')
             falta = deficit
             
             # Busca ofertas de todas as outras MGs
@@ -489,10 +534,27 @@ class SimuladorMercado:
                 oferta['kw_disp'] -= enviar
                 falta -= receber
             
-            # Residual vai para concessionária
-            if falta > 0.001 and mg_comp.concessionaria:
-                estado_comp.uso_concessionaria[t] += falta
-                estado_comp.custo_concessionaria[t] += falta * mg_comp.concessionaria.tarifa / 60
+            # Residual vai para concessionária (ou fica não suprido)
+            self._suprir_residual(estado_comp, falta, t)
+
+    def _suprir_residual(self, estado: EstadoMG, falta: float, t: int):
+        """
+        Supre o déficit residual pela concessionária, respeitando falhas da rede.
+        O que a rede não consegue suprir é registrado como energia não suprida.
+        """
+        if falta <= 0.001:
+            return
+        mg = estado.microrrede
+        suprido = 0.0
+        if mg.concessionaria:
+            suprido = falta * estado.disp_concessionaria[t]
+            if suprido > 0:
+                estado.uso_concessionaria[t] += suprido
+                estado.custo_concessionaria[t] += suprido * mg.concessionaria.tarifa / 60
+        nao_suprido = falta - suprido
+        if nao_suprido > 0.001:
+            estado.energia_nao_suprida[t] += nao_suprido
+            estado.custo_deficit[t] += nao_suprido * self.custo_deficit / 60
     
     def simular(self, callback=None) -> ResultadoSimulacao:
         """
@@ -546,8 +608,9 @@ class SimuladorMercado:
             c_conc = est.custo_concessionaria.sum()
             c_compras = est.gasto_compras.sum()
             r_vendas = est.receita_vendas.sum()
+            c_deficit = est.custo_deficit.sum()
             
-            custo_total[nome] = c_interno + c_conc + c_compras - r_vendas
+            custo_total[nome] = c_interno + c_conc + c_compras - r_vendas + c_deficit
             receita[nome] = r_vendas
             gasto_compras[nome] = c_compras
             
@@ -557,7 +620,7 @@ class SimuladorMercado:
             energia_comprada_total = est.energia_comprada.sum()
             tarifa = mg.concessionaria.tarifa if mg.concessionaria else 0
             custo_conc_isolado = (est.uso_concessionaria.sum() + energia_comprada_total) * tarifa / 60
-            custo_isolado[nome] = c_interno + custo_conc_isolado
+            custo_isolado[nome] = c_interno + custo_conc_isolado + c_deficit
         
         economia = {n: custo_isolado[n] - custo_total[n] for n in estados}
         
@@ -576,6 +639,9 @@ class SimuladorMercado:
             volume_total_kwh=vol_kwh,
             perdas_totais_kwh=perdas_kwh,
             num_transacoes=len(self.trades),
+            energia_nao_suprida_por_mg={n: float(e.energia_nao_suprida.sum()) / 60 for n, e in estados.items()},
+            energia_nao_suprida_total_kwh=float(sum(e.energia_nao_suprida.sum() for e in estados.values())) / 60,
+            falhas=list(self.falhas),
         )
 
 
@@ -614,7 +680,7 @@ class OtimizadorPosDia:
         for nome, est in resultado.estados.items():
             custo_inst += (est.custo_solar + est.custo_bateria + est.custo_diesel + 
                           est.custo_biogas + est.custo_concessionaria + 
-                          est.gasto_compras - est.receita_vendas)
+                          est.gasto_compras - est.receita_vendas + est.custo_deficit)
         return custo_inst
     
     def otimizar(self, resultado_original: ResultadoSimulacao, callback=None) -> Dict:

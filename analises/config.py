@@ -39,6 +39,13 @@ class ConfigAnalise:
     # ===== PARÂMETROS DO BALCÃO =====
     margem_venda: float = 0.05               # 5% margem sobre custo médio
     coef_perda_km: float = 0.004             # 0.4%/km de perda por distância
+
+    # ===== FALHAS (simulação do mercado) =====
+    # Lista de mercado.falhas.EventoFalha aplicada a toda simulação feita
+    # com esta configuração (inclusive re-simulações dos otimizadores).
+    falhas: list = field(default_factory=list)
+    # Penalidade (R$/kWh) pela energia não suprida; 0 = não entra no custo.
+    custo_deficit: float = 0.0
     
     def fonte_disponivel(self, fonte: str, microrrede) -> bool:
         """
