@@ -15,6 +15,31 @@ from models.Microrrede import Microrrede
 from models.schemas import MicrorredeSchema
 from models.CRUD import Ler, Ler_Objeto
 import models.CRUD as _crud
+import importlib
+import sys
+
+
+def _recarregar_modulos_desatualizados():
+    """
+    O Streamlit pode manter em memória uma versão antiga dos módulos depois de
+    um deploy: a página é reexecutada, mas os módulos já importados não. Se o
+    simulador ou a configuração carregados não tiverem o suporte a falhas,
+    recarrega-os a partir dos arquivos atuais.
+    """
+    sim = sys.modules.get("mercado.simulacao_simultanea")
+    cfg = sys.modules.get("analises.config")
+    desatualizado = (
+        (sim is not None and not hasattr(getattr(sim, "SimuladorMercado", None), "_suprir_residual"))
+        or (cfg is not None and "falhas" not in getattr(getattr(cfg, "ConfigAnalise", None), "__dataclass_fields__", {}))
+    )
+    if desatualizado:
+        for nome in ("analises.config", "mercado.falhas", "mercado.simulacao_simultanea"):
+            if nome in sys.modules:
+                importlib.reload(sys.modules[nome])
+
+
+_recarregar_modulos_desatualizados()
+
 from analises.config import ConfigAnalise
 from mercado.simulacao_simultanea import SimuladorMercado
 from mercado.falhas import (
